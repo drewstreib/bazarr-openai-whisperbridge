@@ -97,6 +97,8 @@ Groq provides fast, free-tier Whisper inference as a drop-in replacement for Ope
 | `TRANSLATE_VIA_TRANSCRIPTIONS` | `false` | Send translate tasks to `/audio/transcriptions` with the source language (plus `TRANSLATE_EXTRA_FIELDS`) instead of `/audio/translations`. For backends that serve translation as a flag on one route, e.g. whisper.cpp's server |
 | `TRANSCRIBE_USE_WORDS` / `TRANSLATE_USE_WORDS` | `true` | Build subtitles from word timestamps. Set `false` to use the provider's segments (wrapped to the line limits) when its word timings are unreliable for that task, e.g. whisper.cpp with VAD |
 | `MAX_CUE_SECS` | `0` *(off)* | Longest time a subtitle stays on screen; longer ones are cut short. Netflix's guideline maximum is `7` |
+| `MIN_CUE_SECS` | `0` *(off)* | Shortest time on screen; a shorter subtitle is extended into the silence after it, never past the next one. Netflix's minimum is `0.833` (5/6 s) |
+| `MIN_GAP_SECS` | `0` *(off)* | Gap kept between subtitles. Netflix asks for 2 frames, `0.083` at 24 fps. Setting any of these three also orders the subtitles and removes overlaps |
 | `BRIDGE_HOST` / `BRIDGE_PORT` | `0.0.0.0` / `9000` | Listen address |
 
 ### Using with a local whisper.cpp server

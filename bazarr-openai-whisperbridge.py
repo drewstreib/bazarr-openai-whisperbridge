@@ -67,9 +67,12 @@ TRANSLATE_VIA_TRANSCRIPTIONS = _env_bool('TRANSLATE_VIA_TRANSCRIPTIONS', False)
 TRANSCRIBE_USE_WORDS = _env_bool('TRANSCRIBE_USE_WORDS', True)
 TRANSLATE_USE_WORDS  = _env_bool('TRANSLATE_USE_WORDS', True)
 
-# Longest time a subtitle stays on screen; a longer one is cut short.
-# 0 disables. Netflix's guideline maximum is 7 s.
+# Subtitle timing rules (Netflix Timed Text Style Guide: 5/6 s minimum,
+# 7 s maximum, 2 frames between subtitles). Each 0 disables. Cues are also
+# put in order and never overlap once any of these is set.
 MAX_CUE_SECS = float(os.getenv('MAX_CUE_SECS', '0'))
+MIN_CUE_SECS = float(os.getenv('MIN_CUE_SECS', '0'))
+MIN_GAP_SECS = float(os.getenv('MIN_GAP_SECS', '0'))
 
 BRIDGE_HOST = os.getenv('BRIDGE_HOST', '0.0.0.0')
 BRIDGE_PORT = int(os.getenv('BRIDGE_PORT', '9000'))
@@ -118,15 +121,42 @@ def seconds_to_srt_timestamp(seconds: float) -> str:
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
 
 
+def apply_timing_rules(segments: list[dict]) -> list[dict]:
+    """
+    Enforce MAX_CUE_SECS / MIN_CUE_SECS / MIN_GAP_SECS on subtitle timing:
+    order cues by start, drop empty ones, cap long cues, extend short ones
+    into the silence after them (never past the next cue), and keep cues
+    from overlapping. A no-op when all three are 0.
+    """
+    if MAX_CUE_SECS <= 0 and MIN_CUE_SECS <= 0 and MIN_GAP_SECS <= 0:
+        return segments
+    cues = sorted(
+        ({**s} for s in segments if s["text"].strip()),
+        key=lambda s: (s["start"], s["end"]),
+    )
+    for i, cue in enumerate(cues):
+        if i > 0:
+            # Never start before the previous cue (plus the gap) has ended.
+            cue["start"] = max(cue["start"], cues[i - 1]["end"] + MIN_GAP_SECS)
+        end = max(cue["end"], cue["start"])
+        if MAX_CUE_SECS > 0:
+            end = min(end, cue["start"] + MAX_CUE_SECS)
+        if MIN_CUE_SECS > 0 and end - cue["start"] < MIN_CUE_SECS:
+            end = cue["start"] + MIN_CUE_SECS
+            if i + 1 < len(cues):
+                # Use only the silence before the next cue; a cue that still
+                # comes out short is kept rather than delaying the next one.
+                end = max(min(end, cues[i + 1]["start"] - MIN_GAP_SECS), cue["end"], cue["start"])
+        cue["end"] = end
+    return [c for c in cues if c["end"] > c["start"]]
+
+
 def segments_to_srt(segments: list[dict]) -> str:
     lines = []
-    for i, seg in enumerate(segments, start=1):
-        end = seg['end']
-        if MAX_CUE_SECS > 0:
-            end = min(end, seg['start'] + MAX_CUE_SECS)
+    for i, seg in enumerate(apply_timing_rules(segments), start=1):
         lines.append(
             f"{i}\n"
-            f"{seconds_to_srt_timestamp(seg['start'])} --> {seconds_to_srt_timestamp(end)}\n"
+            f"{seconds_to_srt_timestamp(seg['start'])} --> {seconds_to_srt_timestamp(seg['end'])}\n"
             f"{seg['text']}\n"
         )
     return "\n".join(lines)
