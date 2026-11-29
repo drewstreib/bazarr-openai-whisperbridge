@@ -1,13 +1,15 @@
-version = '1.0'
+version = '1.1'
 
 import os
 import io
+import json
 import math
 import re
+import textwrap
 import traceback
 from fastapi import FastAPI, File, UploadFile, Query, HTTPException
 from fastapi.responses import StreamingResponse
-from typing import Union
+from typing import Literal, Union
 from openai import OpenAI, APIStatusError
 import ffmpeg
 import time
@@ -16,12 +18,61 @@ import uvicorn
 in_docker = os.path.exists("/.dockerenv")
 docker_status = "Docker" if in_docker else "Standalone"
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_json_object(name: str) -> dict:
+    """Parse an env var holding a JSON object of extra form fields ({} if unset)."""
+    value = os.getenv(name, "").strip()
+    if not value:
+        return {}
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{name} must be a JSON object, got: {value}")
+    return parsed
+
+
+# OpenAI SDK defaults are a 600 s timeout and 2 retries. Against a backend that
+# queues requests (e.g. a single local whisper.cpp server), a retry resubmits
+# work that is still waiting its turn, so make both configurable.
+OPENAI_TIMEOUT_SECS = float(os.getenv('OPENAI_TIMEOUT_SECS', '600'))
+OPENAI_MAX_RETRIES  = int(os.getenv('OPENAI_MAX_RETRIES', '2'))
+
 app = FastAPI()
-client = OpenAI()
+client = OpenAI(timeout=OPENAI_TIMEOUT_SECS, max_retries=OPENAI_MAX_RETRIES)
 
 force_detected_language_to = os.getenv('FORCE_DETECTED_LANGUAGE_TO', 'en')
 whisper_model = os.getenv('WHISPER_MODEL', 'whisper-1')
 whisper_translate_model = os.getenv('WHISPER_TRANSLATE_MODEL', whisper_model)
+
+# Extra multipart form fields sent with each request, per task (JSON objects).
+# Lets a backend's own parameters through, e.g. whisper.cpp's server:
+#   TRANSCRIBE_EXTRA_FIELDS='{"beam_size": 5, "max_context": 0}'
+#   TRANSLATE_EXTRA_FIELDS='{"translate": true, "vad": true, "max_context": 0}'
+TRANSCRIBE_EXTRA_FIELDS = _env_json_object('TRANSCRIBE_EXTRA_FIELDS')
+TRANSLATE_EXTRA_FIELDS  = _env_json_object('TRANSLATE_EXTRA_FIELDS')
+
+# Send translate tasks to /audio/transcriptions (with the source language and
+# TRANSLATE_EXTRA_FIELDS) instead of /audio/translations — for backends that
+# serve translation as a flag on their one transcription route (whisper.cpp).
+TRANSLATE_VIA_TRANSCRIPTIONS = _env_bool('TRANSLATE_VIA_TRANSCRIPTIONS', False)
+
+# Build subtitles from word timestamps (Netflix-style segmentation) when the
+# response has them; set false to use the provider's segments instead, e.g.
+# when the backend's word timings are unreliable for that task.
+TRANSCRIBE_USE_WORDS = _env_bool('TRANSCRIBE_USE_WORDS', True)
+TRANSLATE_USE_WORDS  = _env_bool('TRANSLATE_USE_WORDS', True)
+
+# Longest time a subtitle stays on screen; a longer one is cut short.
+# 0 disables. Netflix's guideline maximum is 7 s.
+MAX_CUE_SECS = float(os.getenv('MAX_CUE_SECS', '0'))
+
+BRIDGE_HOST = os.getenv('BRIDGE_HOST', '0.0.0.0')
+BRIDGE_PORT = int(os.getenv('BRIDGE_PORT', '9000'))
 
 MAX_UPLOAD_BYTES = int(os.getenv('MAX_UPLOAD_MB', '24')) * 1024 * 1024
 OPUS_BITRATE_BPS = int(os.getenv('OPUS_BITRATE_KBPS', '24')) * 1000
@@ -70,9 +121,12 @@ def seconds_to_srt_timestamp(seconds: float) -> str:
 def segments_to_srt(segments: list[dict]) -> str:
     lines = []
     for i, seg in enumerate(segments, start=1):
+        end = seg['end']
+        if MAX_CUE_SECS > 0:
+            end = min(end, seg['start'] + MAX_CUE_SECS)
         lines.append(
             f"{i}\n"
-            f"{seconds_to_srt_timestamp(seg['start'])} --> {seconds_to_srt_timestamp(seg['end'])}\n"
+            f"{seconds_to_srt_timestamp(seg['start'])} --> {seconds_to_srt_timestamp(end)}\n"
             f"{seg['text']}\n"
         )
     return "\n".join(lines)
@@ -238,53 +292,106 @@ def _find_line_split(words: list[dict]) -> int:
 # Response parsing
 # ---------------------------------------------------------------------------
 
-def verbose_json_to_segments(response) -> list[dict]:
+def _field(obj, name: str, default=None):
+    """
+    Read a field from an SDK model or a plain dict.
+
+    The OpenAI SDK types the fields it knows; fields outside its schema —
+    such as words nested inside segments, as whisper.cpp returns them —
+    arrive as plain dicts, which getattr() alone would read as missing.
+    """
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _words(items) -> list[dict]:
+    raw = []
+    for w in items or []:
+        start, end = _field(w, "start"), _field(w, "end")
+        if start is None or end is None:
+            continue
+        raw.append({"word": _field(w, "word", "") or "", "start": start, "end": end})
+
+    # Some backends (whisper.cpp) return sub-word TOKENS, where a leading
+    # space marks the start of a new word (" weird", "o", "?"). Detect that
+    # and glue each space-less token onto the word before it, so the
+    # segmentation below sees "weirdo?" and not "weird o ?". Word lists
+    # without leading spaces (Groq, OpenAI) pass through unchanged.
+    spaced = sum(1 for w in raw if w["word"][:1].isspace())
+    if raw and spaced * 2 >= len(raw):
+        merged: list[dict] = []
+        for w in raw:
+            if merged and not w["word"][:1].isspace():
+                merged[-1]["word"] += w["word"]
+                merged[-1]["end"] = max(merged[-1]["end"], w["end"])
+            else:
+                merged.append(dict(w))
+        raw = merged
+
+    return [
+        {"word": w["word"].strip(), "start": w["start"], "end": w["end"]}
+        for w in raw
+        if w["word"].strip()
+    ]
+
+
+def split_segment_text(start: float, end: float, text: str) -> list[dict]:
+    """
+    Fit one provider segment (no word timings) into subtitles of at most
+    MAX_LINES lines of MAX_LINE_LENGTH characters. Overflow becomes further
+    subtitles, splitting the segment's time in proportion to text length.
+    """
+    lines = textwrap.wrap(" ".join(text.split()), MAX_LINE_LENGTH) or [""]
+    groups = [lines[i:i + MAX_LINES] for i in range(0, len(lines), MAX_LINES)]
+    if len(groups) == 1:
+        return [{"start": start, "end": end, "text": "\n".join(groups[0])}]
+    total_chars = sum(len(line) for line in lines) or 1
+    cues, t = [], start
+    for group in groups:
+        span = (end - start) * sum(len(line) for line in group) / total_chars
+        cues.append({"start": t, "end": t + span, "text": "\n".join(group)})
+        t += span
+    return cues
+
+
+def verbose_json_to_segments(response, use_words: bool = True) -> list[dict]:
     """
     Extract and segment the API response into subtitle-ready dicts.
 
-    Groq returns words at the top level; OpenAI nests them in segments.
-    Either way we pass the word list through split_segments() so line
+    Groq returns words at the top level; OpenAI and whisper.cpp nest them in
+    segments. Either way the word list goes through split_segments() so line
     length, gap splitting, and punctuation-aware breaks are applied uniformly.
+    With use_words false, or when a segment has no words, the provider's
+    segment is used, wrapped to the same line limits.
     """
     # --- Groq: top-level words ---
-    top_words = [
-        {
-            "word":  getattr(w, "word",  "").strip(),
-            "start": getattr(w, "start", None),
-            "end":   getattr(w, "end",   None),
-        }
-        for w in (getattr(response, "words", None) or [])
-        if getattr(w, "start", None) is not None
-        and getattr(w, "end",   None) is not None
-    ]
+    top_words = _words(_field(response, "words")) if use_words else []
     if top_words:
         top_words.sort(key=lambda w: w["start"])
         print(f"Using {len(top_words)} top-level words.")
         return split_segments(top_words)
 
-    # --- OpenAI: segment-nested words ---
-    raw_segments = getattr(response, "segments", None) or []
+    # --- OpenAI / whisper.cpp: segment-nested words ---
+    raw_segments = _field(response, "segments") or []
     segments = []
+    used_words = 0
     for seg in raw_segments:
-        start = getattr(seg, "start", None)
-        end   = getattr(seg, "end",   None)
-        text  = (getattr(seg, "text", "") or "").strip()
-        if start is None or end is None:
+        start = _field(seg, "start")
+        end   = _field(seg, "end")
+        text  = (_field(seg, "text", "") or "").strip()
+        if start is None or end is None or not text:
             continue
-        words = [
-            {
-                "word":  getattr(w, "word", "").strip(),
-                "start": w.start,
-                "end":   w.end,
-            }
-            for w in (getattr(seg, "words", None) or [])
-            if getattr(w, "start", None) is not None
-            and getattr(w, "end",   None) is not None
-        ]
+        words = _words(_field(seg, "words")) if use_words else []
         if words:
+            used_words += len(words)
             segments.extend(split_segments(words))
         else:
-            segments.append({"start": start, "end": end, "text": text})
+            segments.extend(split_segment_text(start, end, text))
+    print(
+        f"Using {used_words} segment-nested words." if used_words
+        else f"Using {len(raw_segments)} provider segments (no word timings)."
+    )
     return segments
 
 
@@ -371,14 +478,26 @@ def _call_api(opus: io.BytesIO, task: str, language: str | None) -> list[dict]:
             response_format="verbose_json",
             language=language,
             timestamp_granularities=["word", "segment"],
+            extra_body=TRANSCRIBE_EXTRA_FIELDS or None,
+        )
+        return verbose_json_to_segments(response, TRANSCRIBE_USE_WORDS)
+    if TRANSLATE_VIA_TRANSCRIPTIONS:
+        response = client.audio.transcriptions.create(
+            model=whisper_translate_model,
+            file=opus,
+            response_format="verbose_json",
+            language=language,
+            timestamp_granularities=["word", "segment"],
+            extra_body=TRANSLATE_EXTRA_FIELDS or None,
         )
     else:
         response = client.audio.translations.create(
             model=whisper_translate_model,
             file=opus,
             response_format="verbose_json",
+            extra_body=TRANSLATE_EXTRA_FIELDS or None,
         )
-    return verbose_json_to_segments(response)
+    return verbose_json_to_segments(response, TRANSLATE_USE_WORDS)
 
 
 def _transcribe_pcm_chunks(
@@ -452,7 +571,7 @@ def detect_language():
 
 @app.post("/asr")
 def asr(
-    task: Union[str, None] = Query(default="transcribe", enum=["transcribe", "translate"]),
+    task: Literal["transcribe", "translate"] = Query(default="transcribe"),
     language: Union[str, None] = Query(default=None),
     video_file: Union[str, None] = Query(default=None),
     audio_file: UploadFile = File(...),
@@ -494,6 +613,9 @@ if __name__ == "__main__":
         f"opus: {OPUS_BITRATE_BPS // 1000} kbps | "
         f"max upload: {MAX_UPLOAD_BYTES // 1024 // 1024} MB | "
         f"max line: {MAX_LINE_LENGTH} chars | "
-        f"gap split: {GAP_SPLIT_SECS}s"
+        f"gap split: {GAP_SPLIT_SECS}s | "
+        f"max cue: {MAX_CUE_SECS or 'off'}s | "
+        f"timeout: {OPENAI_TIMEOUT_SECS}s x{OPENAI_MAX_RETRIES} retries | "
+        f"translate via transcriptions: {TRANSLATE_VIA_TRANSCRIPTIONS}"
     )
-    uvicorn.run(app, host="0.0.0.0", port=9000)
+    uvicorn.run(app, host=BRIDGE_HOST, port=BRIDGE_PORT)
