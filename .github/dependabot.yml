@@ -1,6 +1,5 @@
 # Weekly update PRs for the Python dependencies pinned in uv.lock, grouped
-# into one PR. Only the uv ecosystem: the Dockerfile and the Docker Hub
-# workflow are upstream's and this fork does not build or publish either.
+# into one PR. Only the uv ecosystem: this fork builds no container image.
 # On a fork, version updates also need enabling in Settings > Code security.
 version: 2
 updates:

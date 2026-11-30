@@ -10,23 +10,7 @@ A bridge that lets Bazarr's Whisper provider work with any OpenAI-compatible tra
 
 Configure in Bazarr exactly as you would a regular Whisper provider, pointing it at this bridge's address and port (default 9000).
 
-### Docker
-
-```bash
-docker pull mccloud/bazarr-openai-whisperbridge
-```
-
-```yaml
-services:
-  bazarr-openai-whisperbridge:
-    image: mccloud/bazarr-openai-whisperbridge
-    environment:
-      - OPENAI_API_KEY=your_key_here
-      - OPENAI_BASE_URL=https://api.groq.com/openai/v1  # omit for OpenAI
-      - WHISPER_MODEL=whisper-large-v3-turbo
-    ports:
-      - 9000:9000
-```
+This fork publishes no container image; upstream's `mccloud/bazarr-openai-whisperbridge` image is built from upstream's code, not this fork's.
 
 ### Standalone
 
